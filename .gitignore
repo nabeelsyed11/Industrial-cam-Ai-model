@@ -24,12 +24,12 @@ wheels/
 *.egg
 
 # Model and training outputs
-runs/
+# runs/  (commented out to allow model weights)
 dataset/
 ng_captures/
-*.pt
+# *.pt  (commented out to allow model weights)
 *.pth
-*.onnx
+# *.onnx  (commented out to allow model weights)
 
 # IDE
 .vscode/
