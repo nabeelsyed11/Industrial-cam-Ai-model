@@ -25,8 +25,10 @@ wheels/
 
 # Model and training outputs
 # runs/  (commented out to allow model weights)
+runs/detect/train/weights/backup_*/
 dataset/
 ng_captures/
+inspect_*.jpg
 # *.pt  (commented out to allow model weights)
 *.pth
 # *.onnx  (commented out to allow model weights)
