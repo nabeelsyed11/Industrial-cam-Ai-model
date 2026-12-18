@@ -60,6 +60,12 @@ def parse_args():
                         help="Disable object tracking (use raw per-frame detection)")
     parser.add_argument("--mode", choices=["defect", "detect"], default="defect",
                         help="'defect' flags non-OK detections as NG; 'detect' shows general object recognition")
+    parser.add_argument("--classes", nargs="+", default=None,
+                        help="Optional class names to detect (e.g. --classes Bolt Nut)")
+    parser.add_argument("--ok-classes", nargs="+", default=["OK"],
+                        help="Class names treated as GOOD/OK in defect mode (e.g. --ok-classes Bolt)")
+    parser.add_argument("--ng-classes", nargs="+", default=None,
+                        help="Class names treated as NOT GOOD/NG in defect mode (e.g. --ng-classes Nut)")
     parser.add_argument("--plc-ip", type=str, default=None,
                         help="Optional PLC IP for Modbus TCP reject trigger")
     parser.add_argument("--plc-port", type=int, default=502, help="PLC Modbus TCP port")
@@ -69,23 +75,33 @@ def parse_args():
                         help="Minimum seconds between PLC reject triggers")
     parser.add_argument("--cam-line-out", action="store_true",
                         help="Also pulse camera Line1 opto-isolated output on defect")
+    parser.add_argument("--gpio-pin", type=int, default=None,
+                        help="Optional Raspberry Pi 5 BCM GPIO pin to pulse on NG/NOT GOOD (e.g. 17)")
+    parser.add_argument("--gpio-pulse-ms", type=int, default=100,
+                        help="Raspberry Pi GPIO reject pulse duration in ms")
+    parser.add_argument("--gpio-cooldown", type=float, default=0.5,
+                        help="Minimum seconds between Raspberry Pi GPIO pulses")
+    parser.add_argument("--gpio-active-low", action="store_true",
+                        help="Use active-low logic for relay boards (LOW triggers reject)")
     return parser.parse_args()
 
 
 def resolve_model_path(project_dir, explicit_path):
-    """Find best.onnx (preferred for AMD DirectML) or best.pt."""
+    """Find best_ncnn_model (fastest on ARM64/Pi), best.onnx, or best.pt."""
     if explicit_path:
         return explicit_path
     candidates = [
+        os.path.join(project_dir, "runs", "detect", "train", "weights", "best_ncnn_model"),
         os.path.join(project_dir, "runs", "detect", "train", "weights", "best.onnx"),
         os.path.join(project_dir, "runs", "detect", "train", "weights", "best.pt"),
+        os.path.join(project_dir, "best_ncnn_model"),
         os.path.join(project_dir, "best.onnx"),
         os.path.join(project_dir, "best.pt"),
     ]
     for path in candidates:
-        if os.path.isfile(path):
+        if os.path.exists(path):
             return path
-    return candidates[0]
+    return candidates[1]
 
 
 class PLCRejectController:
@@ -140,6 +156,61 @@ class PLCRejectController:
     def close(self):
         if self.client is not None:
             self.client.close()
+
+
+class PiGPIOController:
+    """Non-blocking Raspberry Pi 5 GPIO pulse controller (via gpiozero/lgpio)."""
+
+    def __init__(self, pin=None, pulse_ms=100, cooldown_s=0.5, active_low=False):
+        self.pin = pin
+        self.pulse_ms = pulse_ms
+        self.cooldown_s = cooldown_s
+        self.device = None
+        self._lock = threading.Lock()
+        self._last_trigger = 0.0
+
+        if pin is None:
+            return
+
+        try:
+            from gpiozero import OutputDevice
+            self.device = OutputDevice(pin, active_high=not active_low, initial_value=False)
+            polarity = "active-low" if active_low else "active-high"
+            print(f"[OK] Raspberry Pi GPIO BCM {pin} ready ({polarity}, {pulse_ms}ms pulse)")
+        except ImportError:
+            print("[WARN] gpiozero not installed (pip install gpiozero lgpio). GPIO output disabled.")
+        except Exception as exc:
+            print(f"[WARN] Could not initialize GPIO {pin} ({exc}) — running without GPIO.")
+            self.device = None
+
+    def trigger_reject(self):
+        """Send a non-blocking pulse on the configured GPIO pin if cooldown has elapsed."""
+        if self.device is None:
+            return False
+        now = time.time()
+        with self._lock:
+            if now - self._last_trigger < self.cooldown_s:
+                return False
+            self._last_trigger = now
+
+        def _pulse():
+            try:
+                self.device.on()
+                time.sleep(self.pulse_ms / 1000.0)
+                self.device.off()
+            except Exception as exc:
+                print(f"[WARN] GPIO pulse failed: {exc}")
+
+        threading.Thread(target=_pulse, daemon=True).start()
+        return True
+
+    def close(self):
+        if self.device is not None:
+            try:
+                self.device.off()
+                self.device.close()
+            except Exception:
+                pass
 
 
 class FrameGrabber:
@@ -216,11 +287,15 @@ def class_color(cls_id):
     return palette[int(cls_id) % len(palette)]
 
 
-def draw_detections(display, boxes, names, scale_x, scale_y, mode="defect"):
+def draw_detections(display, boxes, names, scale_x, scale_y, mode="defect", ok_classes=None, ng_classes=None):
     """Draw bounding boxes and labels onto the scaled display frame."""
     detections = []
     if boxes is None or len(boxes) == 0:
         return detections
+
+    ok_set = {c.lower() for c in (ok_classes or ["OK"])}
+    ng_set = {c.lower() for c in ng_classes} if ng_classes else None
+    custom_labels = (ok_set != {"ok"}) or (ng_set is not None)
 
     xyxy_list = boxes.xyxy.cpu().numpy()
     conf_list = boxes.conf.cpu().numpy()
@@ -233,13 +308,25 @@ def draw_detections(display, boxes, names, scale_x, scale_y, mode="defect"):
 
         dx1, dy1 = int(x1 * scale_x), int(y1 * scale_y)
         dx2, dy2 = int(x2 * scale_x), int(y2 * scale_y)
+        status_tag = ""
         if mode == "detect":
             color = class_color(cls_id)
         else:
-            color = (0, 200, 0) if label.upper() == "OK" else (0, 0, 230)
+            lbl_low = label.lower()
+            if lbl_low in ok_set:
+                color = (0, 200, 0)
+                if custom_labels:
+                    status_tag = " [GOOD]"
+            elif ng_set is None or lbl_low in ng_set:
+                color = (0, 0, 230)
+                if custom_labels:
+                    status_tag = " [NOT GOOD]"
+            else:
+                color = (180, 180, 180)
 
         cv2.rectangle(display, (dx1, dy1), (dx2, dy2), color, 2)
-        tag = f"#{track_id} {label} {conf * 100:.0f}%" if track_id is not None else f"{label} {conf * 100:.0f}%"
+        prefix = f"#{track_id} " if track_id is not None else ""
+        tag = f"{prefix}{label}{status_tag} {conf * 100:.0f}%"
         cv2.putText(display, tag, (dx1, max(20, dy1 - 8)),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.55, color, 2)
 
@@ -324,7 +411,7 @@ def main():
 
     model_path = resolve_model_path(project_dir, args.model)
     is_hub_model = args.model and os.sep not in args.model and "/" not in args.model and args.model.endswith(".pt")
-    if not is_hub_model and not os.path.isfile(model_path):
+    if not is_hub_model and not os.path.exists(model_path):
         print(f"[ERROR] Detection model not found at:\n  {model_path}")
         print("        Place your Colab-trained best.onnx / best.pt in runs/detect/train/weights/")
         return
@@ -332,6 +419,23 @@ def main():
     print(f"[INFO] Loading detection model: {model_path}")
     model = YOLO(model_path, task="detect")
     print(f"[OK]   Classes: {model.names}")
+
+    class_ids = None
+    if args.classes:
+        name_map = {str(v).lower(): int(k) for k, v in model.names.items()}
+        class_ids = []
+        for cname in args.classes:
+            if cname.lower() in name_map:
+                class_ids.append(name_map[cname.lower()])
+            else:
+                print(f"[WARN] Class '{cname}' not found in model.names")
+        if not class_ids:
+            print("[ERROR] None of the requested --classes exist in this model.")
+            return
+        print(f"[OK]   Filtering to classes: {[model.names[i] for i in class_ids]}")
+
+    ok_set = {c.lower() for c in args.ok_classes}
+    ng_set = {c.lower() for c in args.ng_classes} if args.ng_classes else None
 
     log_path = os.path.join(project_dir, "inspection_log.csv")
     log_exists = os.path.isfile(log_path)
@@ -349,6 +453,12 @@ def main():
         coil=args.plc_coil,
         pulse_ms=args.plc_pulse_ms,
         cooldown_s=args.plc_cooldown,
+    )
+    gpio = PiGPIOController(
+        pin=args.gpio_pin,
+        pulse_ms=args.gpio_pulse_ms,
+        cooldown_s=args.gpio_cooldown,
+        active_low=args.gpio_active_low,
     )
     saver = AsyncImageSaver()
 
@@ -372,6 +482,7 @@ def main():
         cam = open_hikrobot_camera(exposure_us=args.exposure, roi=args.roi, trigger_mode=0)
         if cam is None:
             plc.close()
+            gpio.close()
             saver.stop()
             log_file.close()
             return
@@ -415,28 +526,40 @@ def main():
                 fps_start = time.time()
 
             if args.no_track or static_image is not None:
-                results = model.predict(bgr, conf=args.conf, imgsz=args.imgsz, verbose=False)
+                results = model.predict(bgr, conf=args.conf, imgsz=args.imgsz,
+                                        classes=class_ids, verbose=False)
             else:
                 results = model.track(bgr, persist=True, conf=args.conf, imgsz=args.imgsz,
-                                      tracker="bytetrack.yaml", verbose=False)
+                                      classes=class_ids, tracker="bytetrack.yaml", verbose=False)
 
             res = results[0]
             h, w = bgr.shape[:2]
             scale = min(1280 / w, 960 / h, 1.0)
             if scale < 1.0:
                 dw, dh = int(w * scale), int(h * scale)
-                display = cv2.resize(bgr, (dw, dh), interpolation=cv2.INTER_AREA)
+                display = cv2.resize(bgr, (dw, dh), interpolation=cv2.INTER_LINEAR)
             else:
                 dw, dh = w, h
                 display = bgr.copy()
 
-            detections = draw_detections(display, res.boxes, model.names, dw / w, dh / h, mode=args.mode)
+            detections = draw_detections(
+                display, res.boxes, model.names, dw / w, dh / h,
+                mode=args.mode, ok_classes=args.ok_classes, ng_classes=args.ng_classes,
+            )
             for label, _, track_id in detections:
                 if track_id is not None and track_id not in seen_session_tracks:
                     seen_session_tracks.add(track_id)
                     session_class_counts[label] += 1
-            sharpness = cv2.Laplacian(cv2.cvtColor(display, cv2.COLOR_BGR2GRAY), cv2.CV_64F).var()
-            defect_dets = [d for d in detections if d[0].upper() != "OK"] if args.mode == "defect" else []
+            sharpness = cv2.Laplacian(cv2.cvtColor(display[::4, ::4], cv2.COLOR_BGR2GRAY), cv2.CV_64F).var()
+            if args.mode == "defect":
+                if ng_set is not None:
+                    defect_dets = [d for d in detections if d[0].lower() in ng_set]
+                else:
+                    defect_dets = [d for d in detections if d[0].lower() not in ok_set]
+                good_dets = [d for d in detections if d[0].lower() in ok_set]
+            else:
+                defect_dets = []
+                good_dets = []
 
             frame_idx += 1
             is_ng = len(defect_dets) > 0
@@ -455,6 +578,7 @@ def main():
 
                 if new_defect:
                     plc.trigger_reject()
+                    gpio.trigger_reject()
                     if args.cam_line_out and cam is not None:
                         pulse_camera_line_out(cam, line="Line1", duration_ms=args.plc_pulse_ms)
 
@@ -471,24 +595,32 @@ def main():
                 banner_color = (180, 110, 0) if detections else (70, 70, 70)
                 banner_text = f"DETECTED: {len(detections)} OBJECT(S)" if detections else "SCANNING - NO OBJECTS"
             else:
-                banner_color = (0, 0, 200) if is_ng else (0, 170, 0)
-                banner_text = f"DEFECT DETECTED ({len(defect_dets)})" if is_ng else "PASS / NO DEFECTS"
+                if is_ng:
+                    banner_color = (0, 0, 200)
+                    banner_text = f"NOT GOOD ({len(defect_dets)})" if ng_set else f"DEFECT DETECTED ({len(defect_dets)})"
+                elif good_dets:
+                    banner_color = (0, 170, 0)
+                    banner_text = f"GOOD ({len(good_dets)})"
+                else:
+                    banner_color = (0, 170, 0)
+                    banner_text = "PASS / NO DEFECTS"
 
             overlay = display.copy()
             cv2.rectangle(overlay, (0, 0), (dw, 52), banner_color, -1)
             cv2.addWeighted(overlay, 0.7, display, 0.3, 0, display)
             cv2.putText(display, banner_text, (15, 36), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (255, 255, 255), 2)
 
+            draw_count_panel(display, detections, session_counts=session_class_counts)
+            session_total = sum(session_class_counts.values())
             if args.mode == "detect":
-                draw_count_panel(display, detections, session_counts=session_class_counts)
-                session_total = sum(session_class_counts.values())
                 stats_text = (
                     f"FPS: {fps_display:.1f}  |  Focus: {sharpness:.0f}  |  "
                     f"In Frame: {len(detections)}  |  Session Total: {session_total}"
                 )
             else:
                 stats_text = (
-                    f"FPS: {fps_display:.1f}  |  Focus: {sharpness:.0f}  |  Frames: {frame_idx}  NG: {ng_frames}  |  "
+                    f"FPS: {fps_display:.1f}  |  Focus: {sharpness:.0f}  |  "
+                    f"Session: {session_total}  |  NG: {ng_frames}  |  "
                     f"NG-save: {'ON' if auto_save_ng else 'OFF'}"
                 )
             if cam is not None and exposure_us:
@@ -531,6 +663,7 @@ def main():
         cap.release()
     saver.stop()
     plc.close()
+    gpio.close()
     cv2.destroyAllWindows()
     log_file.close()
 

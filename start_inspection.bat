@@ -16,9 +16,9 @@ cd /d "%~dp0"
 :: -- Optional Settings (edit as needed) --------------------------------------
 set "CONF=0.20"
 set "IMGSZ=640"
-:: Use --mode detect for general/EESOB objects, or --mode defect for PCB defect inspection
+:: Use --mode defect with --classes/--ok-classes/--ng-classes, or --mode detect for general objects
 :: Add extra flags below if needed, e.g.: --exposure 300 --plc-ip 192.168.1.50 --plc-coil 0
-set "EXTRA_ARGS=--mode detect"
+set "EXTRA_ARGS=--mode defect --classes Bolt Nut --ok-classes Bolt --ng-classes Nut"
 
 echo ============================================================
 echo   PCB Defect Inspection - Pre-flight Checks
