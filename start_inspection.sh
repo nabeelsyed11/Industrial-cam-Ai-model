@@ -14,12 +14,13 @@ cd "$SCRIPT_DIR"
 
 # -- Conveyor & Model Settings (tune for your conveyor speed) ----------------
 CONF="0.20"
-IMGSZ="416"
-# Fixed fast exposure (us) prevents motion blur on moving conveyors;
-# GPIO 17 (physical pin 11) pulses 100ms whenever a Nut (NOT GOOD) is detected
+IMGSZ="640"
+# GPIO 27 (Physical Pin 13) pulses 100ms when Bolt (GOOD) is detected
+# GPIO 17 (Physical Pin 11) pulses 100ms when Nut  (NOT GOOD) is detected
 # Add --gpio-active-low if your relay board triggers on LOW
+# Add --exposure 400 (with bright LED lighting) to freeze fast conveyor blur
 # Add --roi X Y W H (e.g. --roi 768 512 1536 1024) to boost camera FPS 3x
-EXTRA_ARGS="--exposure 400 --mode defect --classes Bolt Nut --ok-classes Bolt --ng-classes Nut --gpio-pin 17"
+EXTRA_ARGS="--no-track --mode defect --classes Bolt Nut --ok-classes Bolt --ng-classes Nut --gpio-ok-pin 27 --gpio-ng-pin 17"
 
 echo "============================================================"
 echo "  Industrial Camera Inspection - Raspberry Pi 5 Pre-flight"

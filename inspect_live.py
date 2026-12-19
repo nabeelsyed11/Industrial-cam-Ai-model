@@ -76,7 +76,11 @@ def parse_args():
     parser.add_argument("--cam-line-out", action="store_true",
                         help="Also pulse camera Line1 opto-isolated output on defect")
     parser.add_argument("--gpio-pin", type=int, default=None,
-                        help="Optional Raspberry Pi 5 BCM GPIO pin to pulse on NG/NOT GOOD (e.g. 17)")
+                        help="Alias for --gpio-ng-pin (BCM GPIO pin to pulse on NG/NOT GOOD)")
+    parser.add_argument("--gpio-ng-pin", type=int, default=None,
+                        help="Raspberry Pi 5 BCM GPIO pin to pulse on NG/NOT GOOD (e.g. 17)")
+    parser.add_argument("--gpio-ok-pin", type=int, default=None,
+                        help="Raspberry Pi 5 BCM GPIO pin to pulse on OK/GOOD (e.g. 27)")
     parser.add_argument("--gpio-pulse-ms", type=int, default=100,
                         help="Raspberry Pi GPIO reject pulse duration in ms")
     parser.add_argument("--gpio-cooldown", type=float, default=0.5,
@@ -161,10 +165,11 @@ class PLCRejectController:
 class PiGPIOController:
     """Non-blocking Raspberry Pi 5 GPIO pulse controller (via gpiozero/lgpio)."""
 
-    def __init__(self, pin=None, pulse_ms=100, cooldown_s=0.5, active_low=False):
+    def __init__(self, pin=None, pulse_ms=100, cooldown_s=0.5, active_low=False, label="OUTPUT"):
         self.pin = pin
         self.pulse_ms = pulse_ms
         self.cooldown_s = cooldown_s
+        self.label = label
         self.device = None
         self._lock = threading.Lock()
         self._last_trigger = 0.0
@@ -176,11 +181,11 @@ class PiGPIOController:
             from gpiozero import OutputDevice
             self.device = OutputDevice(pin, active_high=not active_low, initial_value=False)
             polarity = "active-low" if active_low else "active-high"
-            print(f"[OK] Raspberry Pi GPIO BCM {pin} ready ({polarity}, {pulse_ms}ms pulse)")
+            print(f"[OK] Raspberry Pi GPIO BCM {pin} ({label}) ready ({polarity}, {pulse_ms}ms pulse)")
         except ImportError:
-            print("[WARN] gpiozero not installed (pip install gpiozero lgpio). GPIO output disabled.")
+            print(f"[WARN] gpiozero not installed (pip install gpiozero lgpio). GPIO {label} disabled.")
         except Exception as exc:
-            print(f"[WARN] Could not initialize GPIO {pin} ({exc}) — running without GPIO.")
+            print(f"[WARN] Could not initialize GPIO {pin} ({label}): {exc} — running without GPIO.")
             self.device = None
 
     def trigger_reject(self):
@@ -454,11 +459,20 @@ def main():
         pulse_ms=args.plc_pulse_ms,
         cooldown_s=args.plc_cooldown,
     )
-    gpio = PiGPIOController(
-        pin=args.gpio_pin,
+    ng_pin = args.gpio_ng_pin if args.gpio_ng_pin is not None else args.gpio_pin
+    gpio_ng = PiGPIOController(
+        pin=ng_pin,
         pulse_ms=args.gpio_pulse_ms,
         cooldown_s=args.gpio_cooldown,
         active_low=args.gpio_active_low,
+        label="NG/NOT GOOD",
+    )
+    gpio_ok = PiGPIOController(
+        pin=args.gpio_ok_pin,
+        pulse_ms=args.gpio_pulse_ms,
+        cooldown_s=args.gpio_cooldown,
+        active_low=args.gpio_active_low,
+        label="OK/GOOD",
     )
     saver = AsyncImageSaver()
 
@@ -482,7 +496,8 @@ def main():
         cam = open_hikrobot_camera(exposure_us=args.exposure, roi=args.roi, trigger_mode=0)
         if cam is None:
             plc.close()
-            gpio.close()
+            gpio_ng.close()
+            gpio_ok.close()
             saver.stop()
             log_file.close()
             return
@@ -493,6 +508,7 @@ def main():
     frame_idx = 0
     ng_frames = 0
     seen_ng_tracks = set()
+    seen_ok_tracks = set()
     seen_session_tracks = set()
     session_class_counts = Counter()
     fps_count = 0
@@ -578,7 +594,7 @@ def main():
 
                 if new_defect:
                     plc.trigger_reject()
-                    gpio.trigger_reject()
+                    gpio_ng.trigger_reject()
                     if args.cam_line_out and cam is not None:
                         pulse_camera_line_out(cam, line="Line1", duration_ms=args.plc_pulse_ms)
 
@@ -589,6 +605,14 @@ def main():
 
                 csv_writer.writerow([time.strftime("%Y-%m-%d %H:%M:%S"), status, defect_summary, f"{max_conf:.4f}", saved_path])
                 log_file.flush()
+
+            if good_dets:
+                new_good = any(d[2] is None or d[2] not in seen_ok_tracks for d in good_dets)
+                for d in good_dets:
+                    if d[2] is not None:
+                        seen_ok_tracks.add(d[2])
+                if new_good:
+                    gpio_ok.trigger_reject()
 
             # Top status bar
             if args.mode == "detect":
@@ -663,7 +687,8 @@ def main():
         cap.release()
     saver.stop()
     plc.close()
-    gpio.close()
+    gpio_ng.close()
+    gpio_ok.close()
     cv2.destroyAllWindows()
     log_file.close()
 
